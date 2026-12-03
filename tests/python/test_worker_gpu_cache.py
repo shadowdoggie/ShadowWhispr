@@ -59,6 +59,12 @@ class FakeCuda:
     def get_device_name(self, index: int) -> str:
         return "Fake RTX 5060 Ti"
 
+    def device_count(self) -> int:
+        return 1
+
+    def set_device(self, index: int) -> None:
+        pass
+
     def empty_cache(self) -> None:
         self.empty_cache_calls += 1
         if self.empty_cache_error is not None:

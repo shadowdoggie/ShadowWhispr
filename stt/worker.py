@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -128,6 +129,24 @@ def transcribe(model: Any, processor: Any, audio_path: Path) -> str:
         release_cached_gpu_memory()
 
 
+def select_gpu() -> int:
+    """Make the GPU named by SHADOWWHISPR_GPU the default CUDA device.
+
+    The variable holds part of the card's name (e.g. "5060 Ti"). CUDA numbers
+    devices fastest-first rather than in nvidia-smi order, so matching the name
+    is the only reliable way to pick one. Unset or unmatched keeps device 0.
+    """
+    wanted = os.environ.get("SHADOWWHISPR_GPU", "").strip().lower()
+    if not wanted:
+        return 0
+    for index in range(torch.cuda.device_count()):
+        if wanted in torch.cuda.get_device_name(index).lower():
+            torch.cuda.set_device(index)
+            return index
+    print(f"SHADOWWHISPR_GPU={wanted!r} matches no GPU; using the default", file=sys.stderr, flush=True)
+    return 0
+
+
 def model_files_present() -> bool:
     return all((MODEL_DIR / name).is_file() for name in REQUIRED_MODEL_FILES)
 
@@ -184,6 +203,8 @@ def main() -> int:
             return 1
 
         processor, model = load_speech_stack()
+        # After set_device, plain "cuda" and the memory counters mean this GPU.
+        gpu_index = select_gpu()
         model.to("cuda")
         model.eval()
     except Exception as exc:
@@ -204,7 +225,7 @@ def main() -> int:
             "type": "ready",
             "ready": True,
             "model": str(MODEL_DIR),
-            "device": torch.cuda.get_device_name(0),
+            "device": torch.cuda.get_device_name(gpu_index),
             "error": None,
         }
     )
