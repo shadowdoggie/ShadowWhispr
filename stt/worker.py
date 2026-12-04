@@ -23,7 +23,13 @@ import numpy as np
 import soundfile as sf
 import torch
 from scipy.signal import resample_poly
-from transformers import AutoModelForTDT, AutoProcessor
+from safetensors.torch import load_file
+from transformers import (
+    AutoConfig,
+    AutoModelForTDT,
+    AutoProcessor,
+    GenerationConfig,
+)
 
 
 # The setup script downloads the pinned model revision into this plain folder
@@ -151,6 +157,79 @@ def model_files_present() -> bool:
     return all((MODEL_DIR / name).is_file() for name in REQUIRED_MODEL_FILES)
 
 
+def _materialize_meta_buffers(model: Any) -> None:
+    """Give real values to buffers the meta-device skeleton left empty.
+
+    A few buffers (the encoder's inverse frequencies) are computed from the
+    config inside ``__init__`` instead of shipping in the checkpoint, so on
+    the meta device they get a shape but no data. Every module that owns one
+    ships the static helper that computes it; call that helper.
+    """
+    for module in model.modules():
+        for name, buffer in list(module._buffers.items()):
+            if buffer is None or buffer.device.type != "meta":
+                continue
+            recompute = getattr(
+                module, "compute_default_relative_positional_parameters", None
+            )
+            if recompute is None:
+                raise RuntimeError(
+                    f"Buffer {name} has no data and "
+                    f"{type(module).__name__} cannot recompute it"
+                )
+            module._buffers[name] = recompute(module.config).to(
+                device="cuda", dtype=buffer.dtype
+            )
+
+
+def _build_model_on_gpu() -> Any:
+    """Instantiate the TDT model directly on the GPU, one tensor at a time.
+
+    ``from_pretrained`` builds the entire fp32 model in system RAM before it
+    is handed to the GPU, and the process never gives that staging memory
+    back: for this model it briefly adds several gigabytes to the worker.
+    Instead, build an empty skeleton on the "meta" device (which allocates
+    nothing), then stream each weight from the safetensors file straight onto
+    the GPU as fp16, dropping each fp32 tensor as it is converted.
+    """
+    config = AutoConfig.from_pretrained(str(MODEL_DIR))
+    # from_pretrained also picks up generation_config.json (the decoder's
+    # start token and friends); without it generate() refuses to run.
+    generation_config = GenerationConfig.from_pretrained(str(MODEL_DIR))
+    with torch.device("meta"):
+        model = AutoModelForTDT.from_config(config)
+    model.generation_config = generation_config
+    state = load_file(str(MODEL_DIR / "model.safetensors"), device="cuda")
+    weights: dict[str, torch.Tensor] = {}
+    for name in list(state):
+        weights[name] = state[name].to(torch.float16)
+        state[name] = None  # release each fp32 tensor as it is converted
+    missing, unexpected = model.load_state_dict(weights, strict=False, assign=True)
+    model.tie_weights()
+    if missing or unexpected:
+        raise RuntimeError(
+            "Model weights do not match the loader "
+            f"(missing: {sorted(missing)[:5]}, unexpected: {sorted(unexpected)[:5]})"
+        )
+    _materialize_meta_buffers(model)
+    # The skeleton lives on "meta" until weights are assigned onto it; a tensor
+    # that never arrived would crash the first transcription, far from here.
+    stray = [
+        name
+        for name, tensor in model.state_dict().items()
+        if tensor.device.type != "cuda"
+    ]
+    stray += [
+        f"{module_name}.{buffer_name}"
+        for module_name, module in model.named_modules()
+        for buffer_name, buffer in module._buffers.items()
+        if buffer is not None and buffer.device.type != "cuda"
+    ]
+    if stray:
+        raise RuntimeError(f"Model tensors never reached the GPU: {stray[:5]}")
+    return model
+
+
 def load_speech_stack() -> tuple[Any, Any]:
     """Load processor and model from the plain local model folder.
 
@@ -163,7 +242,7 @@ def load_speech_stack() -> tuple[Any, Any]:
             time.sleep(5)
         try:
             processor = AutoProcessor.from_pretrained(str(MODEL_DIR))
-            model = AutoModelForTDT.from_pretrained(str(MODEL_DIR), dtype=torch.float16)
+            model = _build_model_on_gpu()
             return processor, model
         except Exception as exc:
             last_error = exc
@@ -202,10 +281,10 @@ def main() -> int:
             )
             return 1
 
-        processor, model = load_speech_stack()
-        # After set_device, plain "cuda" and the memory counters mean this GPU.
+        # Select the GPU before loading: the loader streams weights straight
+        # onto the current CUDA device, so plain "cuda" must mean this GPU.
         gpu_index = select_gpu()
-        model.to("cuda")
+        processor, model = load_speech_stack()
         model.eval()
     except Exception as exc:
         # A load failure with the files present usually means an interrupted

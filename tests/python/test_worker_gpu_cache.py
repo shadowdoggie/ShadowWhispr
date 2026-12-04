@@ -83,6 +83,19 @@ class FakeCuda:
         self.allocated -= size
 
 
+class FakeDevice:
+    """Stands in for torch.device("meta"): a with-block that allocates nothing."""
+
+    def __init__(self, device: str) -> None:
+        self.device = device
+
+    def __enter__(self) -> "FakeDevice":
+        return self
+
+    def __exit__(self, *exc_info: object) -> bool:
+        return False
+
+
 class FakeTensor:
     """GPU allocation that stays live for exactly as long as it is referenced.
 
@@ -106,6 +119,7 @@ def install_stub_modules() -> tuple[types.ModuleType, dict[str, types.ModuleType
     """Build the fake imports worker.py needs, all inert by themselves."""
     torch = types.ModuleType("torch")
     torch.cuda = FakeCuda()
+    torch.device = FakeDevice
     torch.float16 = "float16"
     torch.inference_mode = contextlib.nullcontext
 
@@ -123,11 +137,24 @@ def install_stub_modules() -> tuple[types.ModuleType, dict[str, types.ModuleType
     scipy.signal = signal
 
     transformers = types.ModuleType("transformers")
+    transformers.AutoConfig = object
     transformers.AutoModelForTDT = object
     transformers.AutoProcessor = object
+    transformers.GenerationConfig = object
+
+    # worker.py streams weights with safetensors directly onto the GPU; the
+    # real package is a hard transformers dependency, but tests never touch it.
+    safetensors = types.ModuleType("safetensors")
+    safetensors_torch = types.ModuleType("safetensors.torch")
+    safetensors_torch.load_file = mock.Mock(
+        side_effect=AssertionError("tests stub _build_model_on_gpu")
+    )
+    safetensors.torch = safetensors_torch
 
     stubs = {
         "numpy": numpy,
+        "safetensors": safetensors,
+        "safetensors.torch": safetensors_torch,
         "soundfile": soundfile,
         "scipy": scipy,
         "scipy.signal": signal,
@@ -413,6 +440,129 @@ class TranscribeReleaseTests(unittest.TestCase):
         self.assertEqual(model.generate_calls, 3)
         self.assertEqual(self.cuda.empty_cache_calls, 3)
         self.assertEqual(self.cuda.reserved, MODEL_ALLOCATED)
+
+
+class FakeGPUTensor:
+    """Tensor stub that reports the device it lives on."""
+
+    def __init__(self, device_type: str = "cuda", dtype: str = "float32") -> None:
+        self.device = types.SimpleNamespace(type=device_type)
+        self.dtype = dtype
+
+    def to(self, *args: object, **kwargs: object) -> "FakeGPUTensor":
+        for arg in list(args) + list(kwargs.values()):
+            if arg in ("cpu", "cuda", "meta"):
+                return FakeGPUTensor(str(arg), self.dtype)
+        return FakeGPUTensor(self.device.type, self.dtype)
+
+
+class FakeTDTModel:
+    """Model stub that records what the loader assigned onto it."""
+
+    def __init__(self) -> None:
+        self.assigned: dict[str, FakeGPUTensor] = {}
+        self._buffers: dict[str, FakeGPUTensor] = {}
+        self.config = object()
+        self.missing: tuple[str, ...] = ()
+        self.unexpected: tuple[str, ...] = ()
+        self.tie_calls = 0
+        self.load_state_dict_calls: list[tuple[dict, bool, bool]] = []
+
+    def load_state_dict(self, state: dict, strict: bool, assign: bool):
+        self.load_state_dict_calls.append((state, strict, assign))
+        self.assigned = dict(state)
+        return self.missing, self.unexpected
+
+    def tie_weights(self) -> None:
+        self.tie_calls += 1
+
+    def state_dict(self) -> dict:
+        return self.assigned
+
+    def modules(self):
+        yield self
+
+    def named_modules(self):
+        yield "", self
+
+
+class BuildModelOnGpuTests(unittest.TestCase):
+    """The loader must stream weights onto the GPU, never stage them in RAM."""
+
+    def setUp(self) -> None:
+        self.worker, _ = load_worker()
+        self.model = FakeTDTModel()
+        self.state_file = {"w1": FakeGPUTensor("cuda"), "w2": FakeGPUTensor("cuda")}
+        self.load_file = mock.Mock(return_value=self.state_file)
+        self.generation_config = object()
+
+        def patch(name: str, value: object) -> None:
+            patcher = mock.patch.object(self.worker, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        patch("AutoConfig", types.SimpleNamespace(from_pretrained=lambda path: object()))
+        patch(
+            "GenerationConfig",
+            types.SimpleNamespace(from_pretrained=lambda path: self.generation_config),
+        )
+        patch("AutoModelForTDT", types.SimpleNamespace(from_config=lambda config: self.model))
+        patch("load_file", self.load_file)
+
+    def test_streams_the_safetensors_file_straight_onto_the_gpu(self) -> None:
+        model = self.worker._build_model_on_gpu()
+
+        self.assertIs(model, self.model)
+        # generate() needs the checkpoint's generation config (start token etc.)
+        self.assertIs(self.model.generation_config, self.generation_config)
+        self.load_file.assert_called_once_with(
+            str(self.worker.MODEL_DIR / "model.safetensors"), device="cuda"
+        )
+        state, strict, assign = self.model.load_state_dict_calls[0]
+        self.assertEqual((strict, assign), (False, True))
+        self.assertEqual(sorted(state), ["w1", "w2"])
+        self.assertEqual(self.model.tie_calls, 1)
+
+    def test_drops_every_converted_tensor_so_ram_never_holds_the_model(self) -> None:
+        self.worker._build_model_on_gpu()
+
+        # The fp32 state dict is emptied entry by entry as each weight is
+        # converted, so the file's tensors never pile up in system RAM.
+        self.assertEqual(self.state_file, {"w1": None, "w2": None})
+
+    def test_raises_when_weights_do_not_match_the_loader(self) -> None:
+        self.model.missing = ("encoder.missing",)
+
+        with self.assertRaises(RuntimeError):
+            self.worker._build_model_on_gpu()
+
+    def test_materializes_meta_buffers_with_the_modules_own_helper(self) -> None:
+        # The encoder's inverse frequencies are computed from the config in
+        # __init__, so on the meta skeleton they have a shape but no data.
+        self.model._buffers["inv_freq"] = FakeGPUTensor("meta")
+        self.model.compute_default_relative_positional_parameters = (
+            lambda config: FakeGPUTensor("cpu")
+        )
+
+        self.worker._build_model_on_gpu()
+
+        self.assertEqual(self.model._buffers["inv_freq"].device.type, "cuda")
+
+    def test_raises_when_a_meta_buffer_cannot_be_recomputed(self) -> None:
+        self.model._buffers["inv_freq"] = FakeGPUTensor("meta")
+
+        with self.assertRaises(RuntimeError):
+            self.worker._build_model_on_gpu()
+
+    def test_raises_when_a_tensor_never_reaches_the_gpu(self) -> None:
+        # A buffer left on "meta" would crash the first transcription, far from
+        # the load; the loader must refuse to return the model instead.
+        self.model.state_dict = lambda: {"rotary.buf": FakeGPUTensor("meta")}
+
+        with self.assertRaises(RuntimeError) as raised:
+            self.worker._build_model_on_gpu()
+
+        self.assertIn("never reached the GPU", str(raised.exception))
 
 
 class MainProtocolTests(unittest.TestCase):
