@@ -107,6 +107,7 @@ public partial class MainWindow : Window
         AppLog.Write($"App started (version {typeof(MainWindow).Assembly.GetName().Version})");
         _lifetime = new CancellationTokenSource();
         _settings = _settingsService.Load();
+        _parakeet.PreferredGpuId = _settings.SpeechGpuId;
         ApplySettingsToUi();
         SetAuthHint(_settings.Provider);
         _tray.Visible = true;
@@ -143,6 +144,7 @@ public partial class MainWindow : Window
         await RefreshModelsAsync(_settings.ModelId);
         _ = RefreshLoginStatusAsync(_settings.Provider);
         _startupComplete = true;
+        _ = LoadSpeechGpuOptionsAsync(_lifetime.Token);
         _ = WarmSpeechEngineAsync(_lifetime.Token);
 
         if (_settings.AutoUpdateEnabled)
@@ -424,12 +426,16 @@ public partial class MainWindow : Window
 
     private async Task WarmSpeechEngineAsync(CancellationToken cancellationToken)
     {
+        var gpuId = _settings.SpeechGpuId;
         try
         {
             SetEngine("Loading Parakeet…", WorkingGold);
+            SpeechGpuStatus.Text = "Loading speech engine…";
             _tray.SetState(TrayState.Starting);
             await _parakeet.StartAsync(cancellationToken);
+            if (gpuId != _settings.SpeechGpuId) return;
             AppLog.Write($"Speech engine ready on {_parakeet.Device}");
+            SpeechGpuStatus.Text = $"In use: {_parakeet.Device}";
             SetupBanner.Visibility = Visibility.Collapsed;
             SetEngine("Parakeet ready · GPU", ReadyGreen);
             UpdateTrayStatus();
@@ -438,6 +444,8 @@ public partial class MainWindow : Window
         catch (OperationCanceledException) { }
         catch (SpeechSetupRequiredException ex)
         {
+            if (gpuId != _settings.SpeechGpuId) return;
+            SpeechGpuStatus.Text = "Speech setup needed";
             AppLog.Write($"Speech setup required (attempted before: {_setupAttempted})");
             _setupScriptPath = ex.SetupScriptPath;
             SetEngine("Speech setup needed", WorkingGold);
@@ -451,6 +459,8 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            if (gpuId != _settings.SpeechGpuId) return;
+            SpeechGpuStatus.Text = "Could not load the speech engine";
             AppLog.Write("Speech engine start failed", ex);
             SetEngine("Parakeet needs attention", ErrorRed);
             _tray.SetStatus("Needs attention");
@@ -794,6 +804,44 @@ public partial class MainWindow : Window
         AiOptions.IsEnabled = _settings.AiEnabled;
         AutoUpdateCheck.IsChecked = _settings.AutoUpdateEnabled;
         _uiReady = true;
+    }
+
+    private async Task LoadSpeechGpuOptionsAsync(CancellationToken cancellationToken)
+    {
+        var detected = await SpeechGpuDiscovery.ListAsync(cancellationToken);
+        if (cancellationToken.IsCancellationRequested) return;
+
+        var options = new List<SpeechGpuOption> { SpeechGpuOption.Automatic };
+        options.AddRange(detected);
+        var savedId = _settings.SpeechGpuId;
+        var selected = options.Find(option => string.Equals(option.Id, savedId, StringComparison.OrdinalIgnoreCase));
+        if (savedId is null && Environment.GetEnvironmentVariable("SHADOWWHISPR_GPU")?.Trim() is { Length: > 0 } legacyName)
+        {
+            selected = detected.FirstOrDefault(option => option.Name.Contains(legacyName, StringComparison.OrdinalIgnoreCase));
+        }
+        else if (!string.IsNullOrWhiteSpace(savedId) && selected is null)
+        {
+            selected = new SpeechGpuOption(savedId, "Previously selected GPU (unavailable)");
+            options.Add(selected);
+        }
+
+        var wasReady = _uiReady;
+        _uiReady = false;
+        SpeechGpuCombo.ItemsSource = options;
+        SpeechGpuCombo.SelectedItem = selected ?? SpeechGpuOption.Automatic;
+        SpeechGpuCombo.IsEnabled = options.Count > 1;
+        _uiReady = wasReady;
+    }
+
+    private async void SpeechGpuChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_uiReady || SpeechGpuCombo.SelectedItem is not SpeechGpuOption gpu ||
+            gpu.Id == _settings.SpeechGpuId) return;
+
+        _settings.SpeechGpuId = gpu.Id;
+        _parakeet.PreferredGpuId = gpu.Id;
+        QueueAutoSave();
+        await WarmSpeechEngineAsync(_lifetime?.Token ?? default);
     }
 
     // --- Microphone selection ---------------------------------------------

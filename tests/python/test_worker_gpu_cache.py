@@ -279,6 +279,42 @@ class FakeModel:
         return types.SimpleNamespace(sequences=FakeBatch(tokens=[7]))
 
 
+class SelectGpuTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.worker, self.cuda = load_worker()
+        self.cuda.device_count = lambda: 2
+        self.cuda.get_device_name = lambda index: ["RTX 5060 Ti", "RTX 4070 Ti"][index]
+        self.cuda.get_device_properties = lambda index: types.SimpleNamespace(
+            uuid=["04a1ec83-d7c0-b3ff-5bbf-03e627fa157b", "66b7edcb-36b9-bed3-375c-b9763c8f009e"][index]
+        )
+        self.cuda.set_device = lambda index: setattr(self, "current_device", index)
+        self.current_device = 0
+
+    def test_selects_saved_gpu_by_uuid_instead_of_the_old_name_override(self) -> None:
+        with mock.patch.dict(self.worker.os.environ, {
+            "SHADOWWHISPR_GPU": "5060 Ti",
+            "SHADOWWHISPR_GPU_ID": "GPU-66b7edcb-36b9-bed3-375c-b9763c8f009e",
+        }):
+            self.assertEqual(self.worker.select_gpu(), 1)
+            self.assertEqual(self.current_device, 1)
+
+    def test_missing_gpu_falls_back_to_cuda_default(self) -> None:
+        with mock.patch.dict(self.worker.os.environ, {
+            "SHADOWWHISPR_GPU": "4070 Ti",
+            "SHADOWWHISPR_GPU_ID": "GPU-11111111-2222-3333-4444-555555555555",
+        }), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.worker.select_gpu(), 0)
+            self.assertEqual(self.current_device, 0)
+
+    def test_explicit_automatic_ignores_the_old_name_override(self) -> None:
+        with mock.patch.dict(self.worker.os.environ, {
+            "SHADOWWHISPR_GPU": "4070 Ti",
+            "SHADOWWHISPR_GPU_ID": "auto",
+        }):
+            self.assertEqual(self.worker.select_gpu(), 0)
+            self.assertEqual(self.current_device, 0)
+
+
 class ReleaseCachedGpuMemoryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.worker, self.cuda = load_worker()

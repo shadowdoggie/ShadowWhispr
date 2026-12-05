@@ -21,6 +21,12 @@ public sealed class AppSettings
     /// </summary>
     public string Microphone { get; set; } = string.Empty;
 
+    /// <summary>
+    /// The speech GPU's NVIDIA UUID, or "auto" for the CUDA default. Older
+    /// settings leave this null to preserve the existing environment override.
+    /// </summary>
+    public string? SpeechGpuId { get; set; }
+
     public bool AiEnabled { get; set; }
     public string Provider { get; set; } = "Claude";
     public string ModelId { get; set; } = "claude-sonnet-5";

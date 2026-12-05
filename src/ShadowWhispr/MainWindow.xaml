@@ -593,6 +593,19 @@
                                            Style="{StaticResource SectionCaption}" Margin="0,5,0,18" />
 
                                 <Border Style="{StaticResource SettingRow}">
+                                    <StackPanel>
+                                        <TextBlock x:Name="SpeechGpuLabel" Text="Speech GPU"
+                                                   Style="{StaticResource FieldLabel}" />
+                                        <ComboBox x:Name="SpeechGpuCombo" Margin="0,6,0,0" MaxWidth="340"
+                                                  HorizontalAlignment="Left" MinWidth="250" IsEnabled="False"
+                                                  AutomationProperties.LabeledBy="{Binding ElementName=SpeechGpuLabel}"
+                                                  DisplayMemberPath="Name" SelectionChanged="SpeechGpuChanged" />
+                                        <TextBlock x:Name="SpeechGpuStatus" Margin="0,7,0,0"
+                                                   Style="{StaticResource Hint}" Text="Loading speech engine…" />
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource SettingRow}">
                                     <CheckBox x:Name="KeepRunningInTrayCheck"
                                               Content="Keep running in the tray when I close this window"
                                               FontSize="13" VerticalAlignment="Center"

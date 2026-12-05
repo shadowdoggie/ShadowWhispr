@@ -136,12 +136,21 @@ def transcribe(model: Any, processor: Any, audio_path: Path) -> str:
 
 
 def select_gpu() -> int:
-    """Make the GPU named by SHADOWWHISPR_GPU the default CUDA device.
+    """Set the CUDA device before loading any model weights."""
+    gpu_id = os.environ.get("SHADOWWHISPR_GPU_ID")
+    if gpu_id is not None:
+        wanted_id = gpu_id.strip().lower().removeprefix("gpu-")
+        if wanted_id in ("", "auto"):
+            return 0
+        for index in range(torch.cuda.device_count()):
+            properties = torch.cuda.get_device_properties(index)
+            if str(getattr(properties, "uuid", "")).lower().removeprefix("gpu-") == wanted_id:
+                torch.cuda.set_device(index)
+                return index
+        print(f"Saved GPU {gpu_id!r} is unavailable; using the default", file=sys.stderr, flush=True)
+        return 0
 
-    The variable holds part of the card's name (e.g. "5060 Ti"). CUDA numbers
-    devices fastest-first rather than in nvidia-smi order, so matching the name
-    is the only reliable way to pick one. Unset or unmatched keeps device 0.
-    """
+    # Keep the older name override for callers without an in-app selection.
     wanted = os.environ.get("SHADOWWHISPR_GPU", "").strip().lower()
     if not wanted:
         return 0

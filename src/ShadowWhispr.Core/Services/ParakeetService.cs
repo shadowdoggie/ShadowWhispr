@@ -9,6 +9,7 @@ public sealed class ParakeetService : IAsyncDisposable
     private readonly SemaphoreSlim _requestLock = new(1, 1);
     private readonly object _startupLock = new();
     private Task? _startupTask;
+    private string? _startupGpuId;
     private Process? _process;
     private StreamWriter? _input;
     private StreamReader? _output;
@@ -18,29 +19,54 @@ public sealed class ParakeetService : IAsyncDisposable
     public bool IsReady { get; private set; }
     public string Device { get; private set; } = "unknown";
     public string? LastError { get; private set; }
+    public string? PreferredGpuId { get; set; }
 
     public event EventHandler? Ready;
 
-    public Task StartAsync(CancellationToken cancellationToken = default)
+    public async Task StartAsync(CancellationToken cancellationToken = default)
     {
+        await _requestLock.WaitAsync(cancellationToken);
+        try
+        {
+            await EnsureStartedAsync(cancellationToken);
+        }
+        finally
+        {
+            _requestLock.Release();
+        }
+    }
+
+    // Both warm-up and transcription hold the request lock. A GPU change can
+    // replace the worker only after it has finished its current transcription.
+    private async Task EnsureStartedAsync(CancellationToken cancellationToken)
+    {
+        var gpuId = PreferredGpuId;
+        // A canceled wait can leave startup in progress. Let it finish before
+        // starting a different worker so the two cannot replace one another.
+        if (_startupGpuId != gpuId && _startupTask is { IsCompleted: false } pending)
+            await pending.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        cancellationToken.ThrowIfCancellationRequested();
+
         Task startupTask;
         lock (_startupLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
 
             if (_startupTask is null ||
-                (_startupTask.IsCompleted && (!IsReady || _process is not { HasExited: false })))
+                (_startupTask.IsCompleted &&
+                 (_startupGpuId != gpuId || !IsReady || _process is not { HasExited: false })))
             {
-                _startupTask = StartCoreAsync();
+                _startupGpuId = gpuId;
+                _startupTask = StartCoreAsync(gpuId);
             }
 
             startupTask = _startupTask;
         }
 
-        return startupTask.WaitAsync(cancellationToken);
+        await startupTask.WaitAsync(cancellationToken);
     }
 
-    private async Task StartCoreAsync()
+    private async Task StartCoreAsync(string? gpuId)
     {
         await TearDownWorkerAsync();
 
@@ -69,6 +95,8 @@ public sealed class ParakeetService : IAsyncDisposable
         };
         startInfo.ArgumentList.Add(worker);
         startInfo.ArgumentList.Add("--server");
+        if (gpuId is not null)
+            startInfo.Environment["SHADOWWHISPR_GPU_ID"] = gpuId;
 
         Process? process = null;
         try
@@ -128,7 +156,7 @@ public sealed class ParakeetService : IAsyncDisposable
         await _requestLock.WaitAsync(cancellationToken);
         try
         {
-            await StartAsync(cancellationToken);
+            await EnsureStartedAsync(cancellationToken);
             var responseCompleted = false;
             try
             {
@@ -207,7 +235,6 @@ public sealed class ParakeetService : IAsyncDisposable
                 _process = null;
                 _input = null;
                 _output = null;
-                _startupTask = null;
             }
         }
 
@@ -303,6 +330,5 @@ public sealed class ParakeetService : IAsyncDisposable
         // DisposeAsync from their UI thread during shutdown, and a continuation
         // posted back to that blocked thread would deadlock the quit.
         await TearDownWorkerAsync().ConfigureAwait(false);
-        _requestLock.Dispose();
     }
 }
