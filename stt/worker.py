@@ -199,7 +199,10 @@ def _build_model_on_gpu() -> Any:
     with torch.device("meta"):
         model = AutoModelForTDT.from_config(config)
     model.generation_config = generation_config
-    state = load_file(str(MODEL_DIR / "model.safetensors"), device="cuda")
+    # Safetensors treats an unindexed "cuda" as cuda:0, even when PyTorch
+    # has selected another device.
+    device = f"cuda:{torch.cuda.current_device()}"
+    state = load_file(str(MODEL_DIR / "model.safetensors"), device=device)
     weights: dict[str, torch.Tensor] = {}
     for name in list(state):
         weights[name] = state[name].to(torch.float16)
@@ -281,8 +284,7 @@ def main() -> int:
             )
             return 1
 
-        # Select the GPU before loading: the loader streams weights straight
-        # onto the current CUDA device, so plain "cuda" must mean this GPU.
+        # Select the CUDA device before loading any model weights or buffers.
         gpu_index = select_gpu()
         processor, model = load_speech_stack()
         model.eval()

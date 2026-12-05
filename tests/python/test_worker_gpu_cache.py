@@ -65,6 +65,9 @@ class FakeCuda:
     def set_device(self, index: int) -> None:
         pass
 
+    def current_device(self) -> int:
+        return 0
+
     def empty_cache(self) -> None:
         self.empty_cache_calls += 1
         if self.empty_cache_error is not None:
@@ -510,13 +513,14 @@ class BuildModelOnGpuTests(unittest.TestCase):
         patch("load_file", self.load_file)
 
     def test_streams_the_safetensors_file_straight_onto_the_gpu(self) -> None:
-        model = self.worker._build_model_on_gpu()
+        with mock.patch.object(self.worker.torch.cuda, "current_device", return_value=1):
+            model = self.worker._build_model_on_gpu()
 
         self.assertIs(model, self.model)
         # generate() needs the checkpoint's generation config (start token etc.)
         self.assertIs(self.model.generation_config, self.generation_config)
         self.load_file.assert_called_once_with(
-            str(self.worker.MODEL_DIR / "model.safetensors"), device="cuda"
+            str(self.worker.MODEL_DIR / "model.safetensors"), device="cuda:1"
         )
         state, strict, assign = self.model.load_state_dict_calls[0]
         self.assertEqual((strict, assign), (False, True))
